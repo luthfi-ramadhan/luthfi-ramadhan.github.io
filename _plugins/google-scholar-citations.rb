@@ -1,6 +1,8 @@
 require "active_support/all"
-require 'nokogiri'
-require 'open-uri'
+require "json"
+require "fileutils"
+require "nokogiri"
+require "open-uri"
 
 module Helpers
   extend ActiveSupport::NumberHelper
@@ -8,7 +10,22 @@ end
 
 module Jekyll
   class GoogleScholarCitationsTag < Liquid::Tag
-    Citations = { }
+    CACHE_PATH = "_data/scholar_citations.json"
+    USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+    def self.load_cache
+      return {} unless File.exist?(CACHE_PATH)
+      JSON.parse(File.read(CACHE_PATH))
+    rescue JSON::ParserError
+      {}
+    end
+
+    def self.save_cache(cache)
+      FileUtils.mkdir_p(File.dirname(CACHE_PATH))
+      File.write(CACHE_PATH, JSON.pretty_generate(cache))
+    end
+
+    Citations = load_cache
 
     def initialize(tag_name, params, tokens)
       super
@@ -16,70 +33,62 @@ module Jekyll
       @scholar_id = splitted[0]
       @article_id = splitted[1]
 
-      if @scholar_id.nil? || @scholar_id.empty?
-        puts "Invalid scholar_id provided"
-      end
-
-      if @article_id.nil? || @article_id.empty?
-        puts "Invalid article_id provided"
-      end
+      puts "Invalid scholar_id provided" if @scholar_id.nil? || @scholar_id.empty?
+      puts "Invalid article_id provided" if @article_id.nil? || @article_id.empty?
     end
 
     def render(context)
-      article_id = context[@article_id.strip]
-      scholar_id = context[@scholar_id.strip]
+      scholar_id = context[@scholar_id.to_s.strip] || @scholar_id
+      article_id = context[@article_id.to_s.strip] || @article_id
+      cache_key = "#{scholar_id}:#{article_id}"
+
+      if GoogleScholarCitationsTag::Citations.key?(cache_key)
+        return GoogleScholarCitationsTag::Citations[cache_key].to_s
+      end
+
       article_url = "https://scholar.google.com/citations?view_op=view_citation&hl=en&user=#{scholar_id}&citation_for_view=#{scholar_id}:#{article_id}"
 
       begin
-          # If the citation count has already been fetched, return it
-          if GoogleScholarCitationsTag::Citations[article_id]
-            return GoogleScholarCitationsTag::Citations[article_id]
-          end
+        sleep(rand(2.0..4.5))
 
-          # Sleep for a random amount of time to avoid being blocked
-          sleep(rand(1.5..3.5))
+        doc = Nokogiri::HTML(
+          URI.open(
+            article_url,
+            "User-Agent" => USER_AGENT,
+            "Accept-Language" => "en-US,en;q=0.9"
+          )
+        )
 
-          # Fetch the article page
-          doc = Nokogiri::HTML(URI.open(article_url, "User-Agent" => "Ruby/#{RUBY_VERSION}"))
+        raw_count = 0
+        description_meta = doc.css('meta[name="description"]')
+        og_description_meta = doc.css('meta[property="og:description"]')
 
-          # Attempt to extract the "Cited by n" string from the meta tags
-          citation_count = 0
+        meta_content = if !description_meta.empty?
+          description_meta[0]["content"]
+        elsif !og_description_meta.empty?
+          og_description_meta[0]["content"]
+        end
 
-          # Look for meta tags with "name" attribute set to "description"
-          description_meta = doc.css('meta[name="description"]')
-          og_description_meta = doc.css('meta[property="og:description"]')
+        if meta_content && (matches = meta_content.match(/Cited by (\d[\d,]*)/))
+          raw_count = matches[1].gsub(",", "").to_i
+        end
 
-          if !description_meta.empty?
-            cited_by_text = description_meta[0]['content']
-            matches = cited_by_text.match(/Cited by (\d+[,\d]*)/)
+        formatted = Helpers.number_to_human(
+          raw_count,
+          format: "%n%u",
+          precision: 2,
+          units: { thousand: "K", million: "M", billion: "B" }
+        )
 
-            if matches
-              citation_count = matches[1].sub(",", "").to_i
-            end
-
-          elsif !og_description_meta.empty?
-            cited_by_text = og_description_meta[0]['content']
-            matches = cited_by_text.match(/Cited by (\d+[,\d]*)/)
-
-            if matches
-              citation_count = matches[1].sub(",", "").to_i
-            end
-          end
-
-        citation_count = Helpers.number_to_human(citation_count, :format => '%n%u', :precision => 2, :units => { :thousand => 'K', :million => 'M', :billion => 'B' })
-
-      rescue Exception => e
-        # Handle any errors that may occur during fetching
-        citation_count = "N/A"
-
-        # Print the error message including the exception class and message
+        GoogleScholarCitationsTag::Citations[cache_key] = formatted
+        GoogleScholarCitationsTag.save_cache(GoogleScholarCitationsTag::Citations)
+        formatted.to_s
+      rescue StandardError => e
         puts "Error fetching citation count for #{article_id} in #{article_url}: #{e.class} - #{e.message}"
+        GoogleScholarCitationsTag::Citations[cache_key] || "N/A"
       end
-
-      GoogleScholarCitationsTag::Citations[article_id] = citation_count
-      return "#{citation_count}"
     end
   end
 end
 
-Liquid::Template.register_tag('google_scholar_citations', Jekyll::GoogleScholarCitationsTag)
+Liquid::Template.register_tag("google_scholar_citations", Jekyll::GoogleScholarCitationsTag)
